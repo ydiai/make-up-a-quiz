@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import time
 from typing import Any, Callable
@@ -20,24 +21,40 @@ def set_backend(fn: Backend | None) -> None:
     _backend = fn
 
 
-def _is_retryable_error(err: Exception) -> bool:
-    msg = str(err)
-    return any(
+def _classify_error(err: Exception) -> tuple[bool, bool]:
+    """回傳 (是否可重試, 是否為每日額度耗盡型 429)。"""
+    msg = f"{type(err).__name__}: {err}"
+    lower = msg.lower()
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+
+    is_429 = code == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg
+    if is_429:
+        daily_exhausted = any(
+            tok in lower for tok in ("per day", "per_day", "daily", "quota")
+        )
+        return (not daily_exhausted), daily_exhausted
+
+    is_transient = code in (500, 503, 504) or any(
         tok in msg
         for tok in (
             "503",
             "UNAVAILABLE",
-            "429",
-            "RESOURCE_EXHAUSTED",
             "500",
             "INTERNAL",
+            "504",
             "timeout",
             "Timeout",
             "DEADLINE_EXCEEDED",
             "ReadTimeout",
-            "read operation timed out"
+            "read operation timed out",
         )
     )
+    return is_transient, False
+
+
+def _is_retryable_error(err: Exception) -> bool:
+    retryable, _ = _classify_error(err)
+    return retryable
 
 
 def _build_client(api_key: str, timeout_sec: float) -> genai.Client:
@@ -84,14 +101,21 @@ def complete(
                 return resp.text or ""
             except Exception as e:
                 last_err = e
-                if _is_retryable_error(e) and attempt < retries:
-                    wait = 2 * (2 ** attempt)
+                retryable, daily_exhausted = _classify_error(e)
+                if daily_exhausted:
                     print(
-                        f"  [重試] 模型 {model_name} 暫時性錯誤（第 {attempt + 1}/{retries} 次），{wait}s 後重試...",
+                        f"  [額度耗盡] 模型 {model_name} 疑似達每日額度上限（429），停止同模型重試。",
+                        flush=True,
+                    )
+                elif retryable and attempt < retries:
+                    wait = 2 * (2 ** attempt) + random.uniform(0.1, 0.8)
+                    print(
+                        f"  [重試] 模型 {model_name} 暫時性錯誤（第 {attempt + 1}/{retries} 次），{wait:.1f}s 後重試...",
                         flush=True,
                     )
                     time.sleep(wait)
                     continue
+
                 if m_idx < len(models) - 1:
                     print(
                         f"  [切換] 模型 {model_name} 失敗，改用備用模型 {models[m_idx + 1]}...",
